@@ -1,325 +1,273 @@
 # Control Pulse Transmon Simulator
 
-这个目录实现了一套面向超导 transmon 单比特的数值仿真链路。当前版本的目标是尽量贴近真实实验设置，同时保持代码结构清晰、便于后续继续扩展。
+这个目录实现了一套面向超导 transmon 单比特的数值仿真链路。当前版本的目标是：
 
-当前主要文件：
+- 尽量贴近实验上的 `prep + target + analysis + Z readout` 工作流
+- 明确区分 `baseband envelope`、`AWG SI/SQ`、`LO mixing` 和主方程演化
+- 保持代码结构简单，方便后续继续做参考门标定和数据库生成
 
-- [transmon_simulator.py](</C:/Users/21495/Desktop/Codex Project/Control Pulse/transmon_simulator.py>)
-- [envelope.py](</C:/Users/21495/Desktop/Codex Project/Control Pulse/envelope.py>)
-- [test_transmon_simulator.ipynb](</C:/Users/21495/Desktop/Codex Project/Control Pulse/test_transmon_simulator.ipynb>)
+主要文件：
 
-## Overview
+- [transmon_simulator.py](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/transmon_simulator.py>)
+- [envelope.py](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/envelope.py>)
+- [tools.py](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/tools.py>)
+- [reference gate calibration.ipynb](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/reference%20gate%20calibration.ipynb>)
+- [test_transmon_simulator.ipynb](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/test_transmon_simulator.ipynb>)
 
-现在的仿真流程分成四层：
+## Current Design
 
-1. 先定义连续的 baseband 包络，例如 Gaussian 或 square。
-2. 用 AWG 采样率对包络进行取样，并生成 AWG 输出的 `SI/SQ list`。
-3. 在 simulator 中把 `SI/SQ` 视作零阶保持的 AWG 输出，再与连续 LO 混频得到时变驱动 `Omega(t)`。
-4. 用 5 能级 transmon 的 Lindblad 主方程对系统演化，并返回 `|0> / |1> / leakage` 的末态读出结果。
+当前版本分成三层：
 
-也就是说，这里明确区分了：
+1. `envelope.py`
+   负责生成 baseband 包络和 pulse dict
 
-- AWG 的离散采样
-- LO 的连续载波
-- 主方程数值积分所需的更细内部时间步
+2. `transmon_simulator.py`
+   负责把 pulse dict 解释成实验序列，并求解 transmon 的开放系统动力学
+
+3. `tools.py`
+   负责提供 notebook 里常用的轻量调用入口
+
+整个链路的核心约定是：
+
+- `i_envelope / q_envelope` 表示 **IF 混频前** 的 baseband I/Q 包络
+- 所有 pulse family 都遵守同一套输出格式
+- pulse sequence 先在 envelope 层拼接，再在全局时间轴上统一混频
+
+## Pulse Representation
+
+当前 pulse dict 至少包含这些字段：
+
+- `time_ns`
+- `tau_ns`
+- `i_envelope`
+- `q_envelope`
+- `SI`
+- `SQ`
+- `omega_if_hz`
+- `phase`
+
+这里的语义是：
+
+- `i_envelope / q_envelope`
+  baseband I/Q quadrature
+
+- `SI / SQ`
+  经过 IF 调制后的 AWG 输出
+
+普通 pulse 和 DRAG pulse 都用同一套格式：
+
+- 纯 Gaussian：
+  `i_envelope = A(t)`, `q_envelope = 0`
+
+- Gaussian + DRAG：
+  `i_envelope = A(t)`, `q_envelope = alpha * dA/dt`
+
+因此在 [concatenate_iq_pulses](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/envelope.py:350>) 里不需要再对 DRAG 做特殊判断。
+
+## IQ Mixing Convention
+
+统一使用下式从 baseband envelope 生成 AWG 输出：
+
+\[
+S_I(t)=I(t)\cos(\omega_{IF} t+\phi)-Q(t)\sin(\omega_{IF} t+\phi)
+\]
+
+\[
+S_Q(t)=-(I(t)\sin(\omega_{IF} t+\phi)+Q(t)\cos(\omega_{IF} t+\phi))
+\]
+
+这对应 [awg_iq_from_envelopes](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/envelope.py:270>)。
+
+最终 simulator 内部再把 `SI/SQ` 和连续 LO 混频，得到驱动项 `omega_drive(t)`。
+
+## Simulator Semantics
+
+当前 simulator 不是“直接塞一个数学初态再直接投影测量”，而是更接近实验流程：
+
+\[
+|0\rangle \rightarrow prep \rightarrow buffer \rightarrow target \rightarrow buffer \rightarrow analysis \rightarrow Z\ readout
+\]
+
+具体来说：
+
+- 固定从 `|0>` 出发
+- `init_state` 决定内部 prep gate
+- `measure_basis` 决定内部 analysis gate
+- 最后始终做 `Z` 基读出，并返回 `basis_p0 / basis_p1 / basis_pleak`
+
+当前支持：
+
+- `init_state`: `z0 / z1 / x+ / x- / y+ / y-`
+- `measure_basis`: `X / Y / Z`
+
+输出里：
+
+- `basis_state_0_label`
+- `basis_state_1_label`
+
+用来说明当前 `basis_p0 / basis_p1` 分别对应哪个基矢。
+
+## Reference Gate Set
+
+[ReferenceGateSet](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/transmon_simulator.py:27>) 当前保存的是参考门参数：
+
+- `pi_amplitude`
+- `pi_drag_alpha`
+- `pi_virtual_z_phase_rad`
+- `pi_2_amplitude`
+- `pi_2_drag_alpha`
+- `pi_2_virtual_z_phase_rad`
+- `x_phase_rad`
+- `omega_if_hz`
+- `tbuffer_ns`
+
+设计约定是：
+
+- `X(pi)` 和 `Y(pi)` 共用一组幅度与 DRAG 参数
+- `X(pi/2)` 和 `Y(pi/2)` 共用一组幅度与 DRAG 参数
+- `Y` 只比 `X` 多一个固定的 `+pi/2` 相位
+- `-pi/2` 用“正幅度 + 相位加 `pi`”实现，不用负幅度
+- `pi_virtual_z_phase_rad` 和 `pi_2_virtual_z_phase_rad` 只用于后续参考门的 frame bookkeeping
+
+当前实现里 **不会自动修改** `ReferenceGateSet.omega_if_hz`。  
+如果想知道和当前 transmon 模型严格共振的 IF，可以手动调用：
+
+```python
+from transmon_simulator import resonant_if_hz
+
+w_if = resonant_if_hz(params)
+```
+
+然后把它显式填到：
+
+```python
+ReferenceGateSet(omega_if_hz=w_if)
+```
+
+当前代码里的 `ReferenceGateSet` 默认值已经对齐到默认 `TransmonParameters` 对应的共振 IF。
+如果你改了 `omega_q_ghz`、`omega_lo_ghz` 或 `ej_over_ec`，建议重新调用 `resonant_if_hz(...)` 再手动填回去。
 
 ## Physical Model
 
-### 1. Transmon Hamiltonian
+当前 transmon 模型采用：
 
-当前使用的物理模型与论文主文保持一致的基本思路：
+- five-level effective transmon subspace
+- charge-basis diagonalization
+- no RWA
+- Lindblad master equation
 
-\[
-H_{\mathrm{tot}}(t) = H_{\mathrm{trans}} + \Omega_1(t)\,\hat n
-\]
-
-其中
+哈密顿量主项为：
 
 \[
 H_{\mathrm{trans}} = 4E_C \hat n^2 - E_J \cos \hat \phi
 \]
 
-代码中先在有限 charge basis 中构造这个哈密顿量，再对角化，取最低的前 `levels=5` 个本征态作为后续动力学的有效子空间。
+驱动通过电荷算符 `n_op` 耦合到系统。
 
-### 2. Open-System Dynamics
+噪声项当前包括：
 
-系统演化采用 Lindblad 主方程：
+- `T1`
+- `T2`
 
-\[
-\dot \rho = -i[H(t), \rho]
-+ \gamma \mathcal D[b]\rho
-+ 2\gamma_\phi \mathcal D[b^\dagger b]\rho
-\]
+默认参数在 [TransmonParameters](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/transmon_simulator.py:50>) 中定义。
 
-其中：
+## Common Usage
 
-- `T1` 决定弛豫率 `gamma`
-- `T2` 和 `T1` 一起决定纯退相干率 `gamma_phi`
-
-当前默认参数与论文量级一致：
-
-- `EJ / EC = 110`
-- `omega_q / 2pi ≈ 6.298 GHz`
-- `omega_LO / 2pi ≈ 6.198 GHz`
-- `T1 = 300 us`
-- `T2 = 300 us`
-
-主方程求解由 `dynamiqs.mesolve(...)` 完成。
-
-## AWG And LO Modeling
-
-### 1. Why AWG and LO are treated differently
-
-这个项目里，AWG 和 LO 不是同一种对象：
-
-- **AWG**：离散采样设备，输出 `SI/SQ` 样点序列
-- **LO**：连续模拟载波，不建模成离散 list
-
-这是当前版本最重要的建模选择之一。
-
-### 2. Baseband envelope
-
-在 [envelope.py](</C:/Users/21495/Desktop/Codex Project/Control Pulse/envelope.py>) 中，先定义连续的 baseband 包络：
-
-- Gaussian 包络
-- square 包络
-- 可选的 DRAG-like 导数项
-
-例如 Gaussian 包络：
-
-\[
-A(t) = A_0 \exp\left(-\frac{(t-t_0)^2}{2\sigma^2}\right)
-\]
-
-### 3. AWG sampling
-
-设 AWG 采样率为：
-
-\[
-f_{\mathrm{AWG}}
-\]
-
-则采样间隔为：
-
-\[
-\tau_{\mathrm{AWG}} = \frac{1}{f_{\mathrm{AWG}}}
-\]
-
-默认：
-
-- `awg_sample_rate_hz = 1.8e9`
-
-所以
-
-\[
-\tau_{\mathrm{AWG}} \approx 0.5556 \text{ ns}
-\]
-
-如果脉冲总时长 `duration_ns = 20 ns`，那么 AWG 样点数大约就是：
-
-\[
-N \approx duration\_ns \cdot f_{\mathrm{AWG}}
-\]
-
-对应到当前实现，就是 `envelope.py` 里先按 `duration_ns` 和 `awg_sample_rate_hz` 自动生成采样时间轴，再在这些时间点上取样。
-
-### 4. IF modulation and AWG SI/SQ
-
-AWG 输出的 `SI/SQ` 采用论文 Appendix F 的口径：
-
-\[
-S_I(t) = I(t)\cos(\omega_{IF} t + \phi)
-\]
-
-\[
-S_Q(t) = -Q(t)\sin(\omega_{IF} t + \phi)
-\]
-
-其中：
-
-- `I(t), Q(t)` 是 baseband 包络
-- `omega_IF` 是中频
-- 当前默认 `omega_if_hz = 100e6`
-
-当前 [envelope.py](</C:/Users/21495/Desktop/Codex Project/Control Pulse/envelope.py>) 的 `gaussian_iq_pulse(...)` 和 `square_iq_pulse(...)` 都是按这个公式生成 AWG 的 `SI/SQ list`。
-
-### 5. Zero-order hold
-
-AWG 的 `SI/SQ list` 在 simulator 中不会再被额外 Gaussian 平滑。
-
-取而代之的是：
-
-- 每个 AWG 点在对应采样区间内保持常数
-- 也就是 zero-order hold / staircase output
-
-这更贴近实际 DAC/AWG 的输出方式。
-
-## LO Mixing And Internal Time Grid
-
-### 1. Continuous LO
-
-LO 在当前模型中被视作连续载波：
-
-\[
-\cos(\omega_{LO} t), \qquad \sin(\omega_{LO} t)
-\]
-
-而不是额外构造成另一组离散 list。
-
-### 2. Final drive
-
-最终耦合到 transmon 哈密顿量中的驱动为：
-
-\[
-\Omega_1(t) = S_I(t)\cos(\omega_{LO} t) + S_Q(t)\sin(\omega_{LO} t)
-\]
-
-这就是 [transmon_simulator.py](</C:/Users/21495/Desktop/Codex Project/Control Pulse/transmon_simulator.py>) 中 `omega_drive` 的来源。
-
-### 3. Why internal `dt` is different from AWG sampling interval
-
-这里有两个不同的时间步：
-
-- `tau_ns`：AWG 样点间隔
-- `dt_ns`：为了数值上解析连续 LO，在 simulator 内部使用的更细积分时间步
-
-它们通常不相同，并且有：
-
-\[
-dt_{ns} \ll tau_{ns}
-\]
-
-当前内部时间步通过 LO 周期和参数 `lo_points_per_period` 决定。
-
-如果：
-
-- `omega_lo_ghz = 6.198`
-- `lo_points_per_period = 16`
-
-那么代码会保证每个 LO 周期至少被分成 16 个内部积分点。
-
-## Readout Definition
-
-当前 simulator 固定从 `|0>` 初态出发，演化结束后返回三类末态布居：
-
-- `ideal_p0`
-- `ideal_p1`
-- `ideal_pleak`
-
-其中：
-
-- `ideal_p0 = rho_final[0,0]`
-- `ideal_p1 = rho_final[1,1]`
-- `ideal_pleak = 1 - ideal_p0 - ideal_p1`
-
-这里的 leakage 指的是进入 `|2>, |3>, |4>` 等高能级的总概率。
-
-同时，代码还可以进一步模拟有限 `shotN` 次测量的统计波动，返回：
-
-- `p0`
-- `p1`
-- `pleak`
-
-这三者是对 `ideal_*` 做 multinomial 抽样后的经验平均值。
-
-所以：
-
-- `ideal_*`：理论概率，不受 `shotN` 影响
-- `p*`：有限采样后的实验样本平均值
-
-## Main Parameters
-
-在 `TransmonParameters` 中，当前最重要的参数有：
-
-- `levels`
-  - 实际参与动力学的能级数，默认 5
-- `charge_cutoff`
-  - 底层 charge basis 截断
-- `ej_over_ec`
-  - `EJ / EC`
-- `omega_q_ghz`
-  - qubit 频率
-- `omega_lo_ghz`
-  - LO 频率
-- `awg_sample_rate_hz`
-  - AWG 采样率，决定 `SI/SQ list` 的时间间隔
-- `lo_points_per_period`
-  - 每个 LO 周期用多少内部时间点去解析
-- `t1_us`
-  - 弛豫时间
-- `t2_us`
-  - 退相干时间
-- `random_seed`
-  - 有限 `shotN` 抽样时的随机种子
-
-## Typical Usage
-
-### 1. Generate a Gaussian AWG pulse
+### 1. 生成 pulse
 
 ```python
-from envelope import gaussian_iq_pulse
+from envelope import gaussian_drag_iq_pulse
 
-pulse = gaussian_iq_pulse(
+pulse = gaussian_drag_iq_pulse(
     duration_ns=20.0,
-    amplitude=1.0,
+    amplitude=0.2,
     sigma_ns=2.5,
+    drag_alpha=-1.0,
     awg_sample_rate_hz=1.8e9,
     omega_if_hz=100e6,
-    zero_pad_ns=2.0,
 )
 ```
 
-### 2. Simulate the transmon response
+### 2. 仿真目标 pulse
 
 ```python
-from transmon_simulator import TransmonParameters, simulate_transmon_readout
+from tools import simulate_awg_pulse
+from transmon_simulator import TransmonParameters
 
 params = TransmonParameters(
     awg_sample_rate_hz=1.8e9,
     lo_points_per_period=16,
 )
 
-result = simulate_transmon_readout(
-    SI=pulse["SI"].tolist(),
-    SQ=pulse["SQ"].tolist(),
-    tau_ns=pulse["tau_ns"],
+result = simulate_awg_pulse(
+    pulse,
     shotN=4096,
     params=params,
+    init_state="z0",
+    measure_basis="Z",
 )
 ```
 
-### 3. Inspect the result
+### 3. 查看结果
 
 ```python
-print(result["ideal_p0"], result["ideal_p1"], result["ideal_pleak"])
-print(result["p0"], result["p1"], result["pleak"])
+print(result["ideal_basis_p0"])
+print(result["ideal_basis_p1"])
+print(result["ideal_basis_pleak"])
 ```
 
-## Notebook
+## Notebooks
 
-[test_transmon_simulator.ipynb](</C:/Users/21495/Desktop/Codex Project/Control Pulse/test_transmon_simulator.ipynb>) 已经按当前这条链路重写，主要用于：
+[reference gate calibration.ipynb](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/reference%20gate%20calibration.ipynb>)
 
-- 查看 AWG 采样后的 `SI/SQ`
-- 查看内部 zero-order hold 后的 `si_hold/sq_hold`
-- 查看最终混频驱动 `omega_drive`
-- 扫 Gaussian 脉冲参数，寻找接近 `X` 和 `X/2` 的候选 pulse
+用于：
 
-## Current Limitations
+- 标定 `pi` / `pi/2` 幅度与 DRAG
+- 标定 `pi_2` virtual-Z
+- 用 `pi/2 -> pi -> pi/2` 校准 `pi` virtual-Z
+- 做 full workflow validation
 
-当前版本还不是最终完整实验模型，已知限制包括：
+[test_transmon_simulator.ipynb](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/test_transmon_simulator.ipynb>)
 
-- 只从 `|0>` 初态出发
-- 只返回 `|0> / |1> / leakage` 末态布居
-- 还没有加入完整的 SPAM/readout error
-- 还没有加入更真实的 IQ imbalance、mixer leakage、线路 transfer function
-- 对 `X/2` 的判断目前还是“人口转移近似”，还不是完整门过程保真度验证
+用于：
 
-## Suggested Next Steps
+- 检查新接口的输入输出 schema
+- 查看 pulse sequence 拼接后的 `SI/SQ`
+- 查看 `omega_drive`
+- 做参考门和相位连续性的基本 sanity check
 
-后续如果要继续往更真实的实验建模推进，建议优先考虑：
+[pulse test.ipynb](</C:/Users/21495/Desktop/Codex%20Project/Control%20Pulse/pulse%20test.ipynb>)
 
-1. 在 [envelope.py](</C:/Users/21495/Desktop/Codex Project/Control Pulse/envelope.py>) 中补更标准的 `gaussian_drag_iq_pulse(...)`
-2. 在 simulator 中加入可选的线性 transfer function，模拟控制线失真
-3. 支持从多个初态出发，以便更严格地判断 `X / X/2` 门效果
-4. 增加 Bloch 球轴向测量或层析相关接口
+用于：
 
+- 检查各类 envelope / pulse family 的波形
+- 查看 `SI/SQ`
+- 查看混频后的驱动
+
+## Current Status
+
+当前这个版本已经完成的关键节点是：
+
+- envelope 接口统一
+- DRAG 不再需要特殊拼接分支
+- sequence 改成 envelope-level concatenation + global remixing
+- simulator 改成实验式 `prep/analysis` 语义
+- 参考门支持 `virtual-Z` bookkeeping
+- 可以手动计算与当前模型匹配的 `resonant_if_hz`
+
+## Known Limitations
+
+当前版本仍然有这些边界：
+
+- target pulse 的未知 virtual-Z 不做补偿
+- readout 仍然是理想 `Z` readout + leakage bucket，不包含更真实的 SPAM/readout error
+- 还没有加入传输线畸变、IQ imbalance、mixer leakage 等硬件误差
+- 参考门质量仍然依赖 notebook 标定结果
+
+## Next Steps
+
+后续如果继续推进，比较自然的方向是：
+
+1. 固定一版稳定的 reference gate calibration 结果
+2. 基于当前 simulator 生成数据库样本
+3. 再决定是否加入更真实的 control-line transfer function 和 readout error
